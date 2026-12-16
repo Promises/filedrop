@@ -423,6 +423,143 @@ class FiledropTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             filedrop.create_share(os.path.join(self.tmp, "missing"), 1)
 
+    # permanent and named links
+
+    def write(self, path, data):
+        """Replace a file the way an update should: write elsewhere, then rename over it."""
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+
+    def named_entry(self, name):
+        with filedrop.tokens() as db:
+            return dict(db[filedrop.named_key(name)])
+
+    def test_forever_link_can_be_downloaded_again_and_again(self):
+        path = os.path.join(self.tmp, "report.pdf")
+        self.write(path, b"version one")
+        token = filedrop.create_share(path, None, forever=True)
+        for _ in range(3):
+            resp, body = self.get(token)
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, b"version one")
+        wait_for(lambda: self.entry(token).get("downloads") == 3)
+        self.assertEqual(self.entry(token)["state"], "open")
+        _, page = self.request("GET", f"/d/{token}")
+        self.assertIn(b"always serves the latest version", page)
+        self.assertIn(b"curl -fo report.pdf", page)
+        self.assertNotIn(b"-fC -", page, "resuming across versions would corrupt the file")
+
+    def test_forever_link_serves_the_latest_version(self):
+        path = os.path.join(self.tmp, "report.pdf")
+        self.write(path, b"version one")
+        token = filedrop.create_share(path, None, forever=True)
+        old_tag = self.get(token, method="HEAD")[0].getheader("ETag")
+        self.write(path, b"version two, longer")
+        resp, body = self.get(token)
+        self.assertEqual(body, b"version two, longer")
+        self.assertNotEqual(resp.getheader("ETag"), old_tag)
+        # a browser resuming the old version gets the whole new file, not a mix
+        resp, body = self.get(token, rng="bytes=4-", headers={"If-Range": old_tag})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(body, b"version two, longer")
+
+    def test_forever_link_follows_a_symlink_on_every_request(self):
+        v1, v2 = os.path.join(self.tmp, "tool-1.jar"), os.path.join(self.tmp, "tool-2.jar")
+        self.write(v1, b"one")
+        self.write(v2, b"two")
+        link = os.path.join(self.tmp, "tool.jar")
+        os.symlink(v1, link)
+        token = filedrop.create_share(link, None, forever=True)
+        self.assertEqual(self.get(token, name="tool.jar")[1], b"one")
+        os.remove(link)
+        os.symlink(v2, link)
+        resp, body = self.get(token, name="tool.jar")
+        self.assertEqual(body, b"two")
+        self.assertIn('filename="tool.jar"', resp.getheader("Content-Disposition"))
+
+    def test_forever_link_never_expires(self):
+        path = os.path.join(self.tmp, "report.pdf")
+        self.write(path, b"data")
+        token = filedrop.create_share(path, None, forever=True)
+        self.edit(token, created=time.time() - 400 * 86400)
+        filedrop.housekeeping()
+        self.assertEqual(self.entry(token)["state"], "open")
+        self.assertEqual(self.get(token)[0].status, 200)
+
+    def test_forever_link_while_file_is_missing(self):
+        path = os.path.join(self.tmp, "report.pdf")
+        self.write(path, b"data")
+        token = filedrop.create_share(path, None, forever=True)
+        os.remove(path)
+        self.assertEqual(self.get(token)[0].status, 503)
+        self.write(path, b"back again")
+        self.assertEqual(self.get(token)[1], b"back again")
+
+    def test_forever_link_supports_conditional_and_range_requests(self):
+        path = os.path.join(self.tmp, "report.pdf")
+        data = os.urandom(5000)
+        self.write(path, data)
+        token = filedrop.create_share(path, None, forever=True)
+        resp, _ = self.get(token, method="HEAD")
+        tag = resp.getheader("ETag")
+        self.assertTrue(resp.getheader("Last-Modified"))
+        self.assertEqual(self.get(token, headers={"If-None-Match": tag})[0].status, 304)
+        resp, body = self.get(token, rng="bytes=100-199")
+        self.assertEqual(resp.status, 206)
+        self.assertEqual(body, data[100:200])
+        self.write(path, data + b"more")
+        self.assertEqual(self.get(token, headers={"If-None-Match": tag})[0].status, 200)
+
+    def test_named_link(self):
+        path = os.path.join(self.tmp, "build-output.jar")
+        self.write(path, b"jar v1")
+        self.assertIsNone(filedrop.create_share(path, None, name="Tool.jar"), "named links have no token")
+        resp, body = self.request("GET", "/f/Tool.jar")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(body, b"jar v1")
+        self.assertEqual(resp.getheader("Content-Type"), "application/java-archive")
+        self.assertIn('filename="Tool.jar"', resp.getheader("Content-Disposition"))
+        self.write(path, b"jar v2")
+        self.assertEqual(self.request("GET", "/f/Tool.jar")[1], b"jar v2")
+        self.assertEqual(self.request("HEAD", "/f/Tool.jar")[0].status, 200)
+        self.assertEqual(self.request("GET", "/f/tool.jar")[0].status, 404, "names are case-sensitive")
+        self.assertEqual(self.request("GET", "/f/Other.jar")[0].status, 404)
+        wait_for(lambda: self.named_entry("Tool.jar").get("downloads") == 2)
+
+    def test_named_link_names_are_unique_until_revoked(self):
+        path = os.path.join(self.tmp, "a.jar")
+        self.write(path, b"a")
+        filedrop.create_share(path, None, name="Tool.jar")
+        with self.assertRaises(ValueError):
+            filedrop.create_share(path, None, name="Tool.jar")
+        filedrop.revoke("Tool.jar")
+        self.assertEqual(self.request("GET", "/f/Tool.jar")[0].status, 410)
+        filedrop.create_share(path, None, name="Tool.jar")
+        self.assertEqual(self.request("GET", "/f/Tool.jar")[0].status, 200)
+
+    def test_bad_names_and_options_are_refused(self):
+        path = os.path.join(self.tmp, "a.jar")
+        self.write(path, b"a")
+        for name in ["", ".hidden", "../etc", "a/b", "a b", "x" * 129]:
+            with self.assertRaises(ValueError, msg=name):
+                filedrop.create_share(path, None, name=name)
+        with self.assertRaises(ValueError):
+            filedrop.create_share(path, 24, forever=True)  # permanent links have no deadline
+        with self.assertRaises(ValueError):
+            filedrop.create_share(path, None)  # one-time links need one
+        for raw in ["/f/../etc/passwd", "/f/.hidden", "/f/a%2Fb", "/f/"]:
+            self.assertEqual(self.request("GET", raw)[0].status, 404, raw)
+
+    def test_named_and_token_links_dont_mix(self):
+        path = os.path.join(self.tmp, "a.jar")
+        self.write(path, b"a")
+        filedrop.create_share(path, None, name="Tool.jar")
+        token, _ = self.share(b"once")
+        self.assertEqual(self.request("GET", f"/f/{token}")[0].status, 404)
+        self.assertEqual(self.request("GET", "/d/Tool.jar")[0].status, 404)
+
     def test_parse_size(self):
         self.assertEqual(filedrop.parse_size("500G"), 500 << 30)
         self.assertEqual(filedrop.parse_size("1.5t"), int(1.5 * (1 << 40)))

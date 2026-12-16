@@ -1,11 +1,14 @@
 # filedrop
 
-One-time links for moving **one big file** between your server and someone else, in either direction:
+Links for moving **big files** between your server and other people, in either direction:
 
 - **Receive:** `filedrop new` gives you a command to send someone. They paste it into a terminal on macOS or
   Linux, and their file lands in its own folder on your server.
-- **Send:** `filedrop share <file>` gives you a link. They open it in a browser or use the curl command on the
-  page, and the link stops working once the file has been downloaded.
+- **Send once:** `filedrop share <file>` gives you a link. They open it in a browser or use the curl command on
+  the page, and the link stops working once the file has been downloaded.
+- **Publish:** `filedrop share <file> --name tool.jar` gives the file a permanent address,
+  `https://drop.example.com/f/tool.jar`, that always serves the file's latest version. Update the file and
+  everyone gets the new one.
 
 The other side needs nothing beyond a browser or the `curl` they already have. Both directions resume after a
 dropped connection.
@@ -63,15 +66,51 @@ recipient clicks it.
 - The service must be able to read the file. With the example systemd unit that means readable by the
   `filedrop` user and not in `/tmp`.
 
+## Permanent and named links
+
+For a file you keep updating, such as a build you hand out, a one-time link is the wrong tool. A permanent link
+never expires, can be downloaded any number of times, and serves whatever the file holds at that moment.
+
+```console
+$ filedrop share /srv/builds/tool.jar --name tool.jar
+Permanent link 281e25ea: serves /srv/builds/tool.jar (now 2.1 MB) until you revoke it. Update the file and the link serves the new version.
+
+Public address (anyone who knows or guesses the name can download it):
+
+  https://drop.example.com/f/tool.jar
+
+Straight to the file:  curl -fo tool.jar https://drop.example.com/f/tool.jar
+```
+
+- **`--name NAME`** gives the link a readable public address, `/f/NAME`, which serves the file directly (no
+  landing page). Names use letters, digits, `.`, `_` and `-`, are case-sensitive, and are unique: to point a name
+  at a different file, `filedrop revoke NAME` and share again. **A named address can be guessed**, so use it only
+  for files meant to be public.
+- **`--forever`** without a name gives a permanent link with a secret address (`/d/<token>`, with the same
+  landing page as a one-time link), for files that should stay private to whoever you send it to.
+- **Updating:** replace the file by writing a new one and renaming it over the old (`cp new.jar tool.jar.tmp &&
+  mv tool.jar.tmp tool.jar`), or point a symlink at the new version: the link follows a symlink on every request.
+  Each download is one consistent version even if you update during it. Writing into the file in place while
+  someone downloads it can give them a mix of both versions.
+- **Caching and resume:** responses carry an `ETag` and `Last-Modified` built from the file's current size and
+  time, so clients can check for a new version with `If-None-Match` (answered `304` when nothing changed), and a
+  browser that resumes an interrupted download gets the whole new file if it changed meanwhile. The printed curl
+  command deliberately has no `-C -`: curl doesn't check the version when resuming, and would append the new
+  version's tail to an old partial file.
+- `filedrop list` shows each permanent link's current size, download count and last download. If the file is
+  missing, the link answers `503` until it is back.
+
 ## Commands
 
 | Command | |
 |---|---|
 | `filedrop new [--hours 72] [--max 500G] [--note TEXT]` | create an upload link and print the command to send |
-| `filedrop share PATH [--hours 72] [--note TEXT]` | create a download link for a file on the server |
+| `filedrop share PATH [--hours 72] [--note TEXT]` | create a one-time download link for a file on the server |
+| `filedrop share PATH --name NAME [--note TEXT]` | publish a file at `/f/NAME`, permanently, always its latest version |
+| `filedrop share PATH --forever [--note TEXT]` | the same with a secret address instead of a name |
 | `filedrop list` | all links, with progress of transfers in flight |
 | `filedrop watch [--interval 5]` | follow transfers live: progress, speed, time left |
-| `filedrop revoke <id>` | kill a link (and delete an upload's partial data) |
+| `filedrop revoke <id or name>` | kill a link (and delete an upload's partial data) |
 | `filedrop serve` | run the HTTP service (from systemd) |
 
 ```console
@@ -121,7 +160,7 @@ unit). Otherwise, when that mount is missing, uploads would quietly fill the ser
 
 ### Proxy notes
 
-- **The proxy must pass `/u/` and `/d/` through without buffering or capping bodies.** With nginx that means
+- **The proxy must pass `/u/`, `/d/` and `/f/` through without buffering or capping bodies.** With nginx that means
   `client_max_body_size 0`, `proxy_request_buffering off` and `proxy_buffering off`; `contrib/nginx.conf` has the
   full set.
 - **Cloudflare's proxy (orange cloud) caps uploads at 100 MB on the free plan.** Make the DNS record DNS-only, or
@@ -131,8 +170,11 @@ unit). Otherwise, when that mount is missing, uploads would quietly fill the ser
 ## Security model
 
 - **The link is the credential.** Anyone holding an upload link can upload one file (up to its size limit) until the
-  file is complete; anyone holding a download link can download the file until it has been sent once. Treat links
-  like passwords: send them over a channel you trust. `filedrop revoke` cancels one.
+  file is complete; anyone holding a download link can download the file until it has been sent once (or, for a
+  permanent link, until you revoke it). Treat links like passwords: send them over a channel you trust.
+  `filedrop revoke` cancels one.
+- **Named links are public.** `/f/NAME` has no secret in it, so anyone can find it by guessing the name. That is
+  the point for a file you publish, and wrong for anything private: use `--forever` without a name for those.
 - **`curl | sh`:** the sender runs a script from your server. It's short and readable: open the upload link in a
   browser to see exactly what it does. It only reads the one file passed to it and sends it with curl. Senders who
   don't want that can use the plain `curl -T` command, which has no automatic resume.
@@ -180,7 +222,8 @@ python3 -m unittest discover -s tests -v
 
 The tests start a real server on a temporary directory and drive it over HTTP, including with the real uploader
 script and curl. They cover resuming in both directions, expiry, revoking, the download grace period, changed
-source files, size and free-space limits, and file-name handling.
+source files, size and free-space limits, file-name handling, and permanent and named links (updates,
+symlinks, conditional requests, name rules).
 
 ## License
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""filedrop: one-time links to receive one large file from someone, or send one to them.
+"""filedrop: links to receive one large file from someone, or send files to them.
 
 Receiving: `filedrop new` makes an upload link. The sender (macOS or Linux, needs only curl) runs:
 
@@ -17,6 +17,12 @@ fetch the link for a preview can't use up a one-time download. The link is spent
 afterwards it still answers requests that resume a download, but not new full downloads.
 The file is served in place and must not change while the link is open.
 
+Permanent links: `filedrop share PATH --forever` makes a link that never expires and can be
+downloaded any number of times; it always serves what PATH holds at that moment, so you keep
+it current by updating the file. A symlink at PATH is followed on every request. With
+`--name NAME` the link gets a readable public address, /f/NAME (e.g. /f/tool.jar), and serves
+the file directly. A named address can be guessed, so use it only for files meant to be public.
+
 A link's deadline only limits when the transfer can start. Once it has started, the link
 stays open until the transfer is complete or the link is revoked, however long that takes;
 an abandoned upload keeps its partial data until `filedrop revoke`.
@@ -24,10 +30,11 @@ an abandoned upload keeps its partial data until `filedrop revoke`.
 Commands:
     filedrop serve                                      run the HTTP service (behind a TLS proxy)
     filedrop new [--hours H] [--max SIZE] [--note TEXT]  create an upload link and print the command
-    filedrop share PATH [--hours H] [--note TEXT]       create a download link for a file
+    filedrop share PATH [--hours H] [--note TEXT]       create a one-time download link for a file
+    filedrop share PATH --forever [--name NAME]         create a permanent link that serves the file's latest version
     filedrop list                                       show links, with progress of transfers in flight
     filedrop watch [--interval S]                       follow transfers in flight: progress, speed, time left
-    filedrop revoke <id>                                kill a link (and drop an upload's partial data)
+    filedrop revoke <id|name>                           kill a link (and drop an upload's partial data)
 
 Environment:
     FILEDROP_PUBLIC_URL  base URL people use, e.g. https://drop.example.com (required for serve, new, share)
@@ -47,6 +54,7 @@ import fcntl
 import hashlib
 import html
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -56,6 +64,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from email.utils import formatdate
 from string import Template
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote
@@ -89,6 +98,8 @@ CONTENT_RANGE_RE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 UNSATISFIABLE = "unsatisfiable"
 KINDS = {"u": "upload", "d": "download"}
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+NAMED_PATH_RE = re.compile(r"^/f/(" + NAME_RE.pattern + r")$")
 
 UPLOADER = r"""#!/bin/sh
 # filedrop uploader: sends one file to @URL@ and resumes after interruptions.
@@ -193,7 +204,7 @@ body { margin: 0; padding: 12vh 16px; background: var(--bg); color: var(--fg); f
 <p class="size">${size}</p>
 <a class="download" href="${url}" download>Download</a>
 <div class="terminal">Or in a terminal (run it again to resume if the connection drops):<pre>${curl}</pre></div>
-<p class="note">This link works once: when the whole file has been downloaded it stops working.</p>
+<p class="note">${note}</p>
 </main>
 </body>
 </html>
@@ -202,6 +213,11 @@ body { margin: 0; padding: 12vh 16px; background: var(--bg); color: var(--fg); f
 
 def token_key(token):
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def named_key(name):
+    """Database key of a named link; named links have no secret token."""
+    return "name:" + name
 
 
 @contextlib.contextmanager
@@ -230,7 +246,12 @@ def kind_of(entry):
 
 
 def is_expired(entry):
-    """A transfer that has started never expires; only a link nobody has used yet does."""
+    """A transfer that has started never expires; only a link nobody has used yet does.
+
+    Permanent links never expire at all.
+    """
+    if entry.get("forever"):
+        return entry["state"] == "expired"
     return entry["state"] == "expired" or (entry["state"] == "open" and time.time() > entry["expires"])
 
 
@@ -400,7 +421,15 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return token, clean_name(rest)
 
+    def named_route(self):
+        """Return the name for /f/<name>, else None."""
+        m = NAMED_PATH_RE.match(self.path.split("?", 1)[0])
+        return m.group(1) if m else None
+
     def do_GET(self):
+        name = self.named_route()
+        if name:
+            return self.named(name)
         kind, token, rest = self.route()
         if kind == "download":
             return self.download(token) if rest else self.landing(token)
@@ -436,6 +465,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, text)
 
     def do_HEAD(self):
+        name = self.named_route()
+        if name:
+            return self.named(name)
         kind, token, rest = self.route()
         if kind == "download":
             return self.download(token) if rest else self.landing(token)
@@ -551,9 +583,18 @@ class Handler(BaseHTTPRequestHandler):
         if error:
             return self.reply(*error)
         url = download_url(token, entry["filename"])
+        if entry.get("forever"):
+            size = live_size(entry)
+            size_text = human(size) if size is not None else "not available right now"
+            note = "This link always serves the latest version of this file."
+            curl = curl_command(entry["filename"], url, resume=False)
+        else:
+            size_text = human(entry["total"])
+            note = "This link works once: when the whole file has been downloaded it stops working."
+            curl = curl_command(entry["filename"], url)
         page = LANDING.substitute(
-            name=html.escape(entry["filename"]), size=html.escape(human(entry["total"])),
-            url=html.escape(url), curl=html.escape(curl_command(entry["filename"], url)))
+            name=html.escape(entry["filename"]), size=html.escape(size_text),
+            url=html.escape(url), curl=html.escape(curl), note=html.escape(note))
         self.reply(200, page, content_type="text/html; charset=utf-8", headers={
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
@@ -562,7 +603,88 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def download(self, token):
-        """Serve a shared file (GET or HEAD), with Range support so downloads can resume."""
+        """Serve a shared file (GET or HEAD) for /d/<token>/<name>."""
+        with tokens() as db:
+            entry, error = usable(db, token, "download", allow_done=True)
+            live = dict(entry) if entry is not None and entry.get("forever") else None
+        if error:
+            return self.reply(*error)
+        if live is not None:
+            return self.serve_live(live, token_key(token))
+        return self.download_once(token)
+
+    def named(self, name):
+        """Serve a named permanent link, /f/<name>."""
+        with tokens() as db:
+            entry = db.get(named_key(name))
+            state = entry["state"] if entry is not None else None
+            live = dict(entry) if state == "open" else None
+        if state == "revoked":
+            return self.reply(410, "This link has been revoked.")
+        if live is None:
+            return self.reply(404, "Not found.")
+        return self.serve_live(live, named_key(name))
+
+    def serve_live(self, entry, key):
+        """Serve whatever a permanent link's file holds right now, any number of times.
+
+        The ETag follows the file's current size and modification time, so a browser that
+        resumes with If-Range after the file was updated gets the whole new file instead of
+        a mix of versions. If-None-Match lets clients check for a new version cheaply.
+        """
+        try:
+            f = open(entry["source"], "rb")
+        except OSError as e:
+            log(f"{entry['id']} cannot read {entry['source']}: {e}")
+            return self.reply(503, "This file is not available right now; try again later.")
+        with f:
+            st = os.fstat(f.fileno())
+            size = st.st_size
+            tag = f'"{size:x}-{st.st_mtime_ns:x}"'
+            common = {
+                "ETag": tag,
+                "Last-Modified": formatdate(st.st_mtime, usegmt=True),
+                "Cache-Control": "no-cache",
+                "Accept-Ranges": "bytes",
+            }
+            if_none_match = self.headers.get("If-None-Match")
+            if (if_none_match and not self.headers.get("Range")
+                    and (if_none_match.strip() == "*" or tag in [t.strip() for t in if_none_match.split(",")])):
+                self.send_response(304)
+                for header, value in common.items():
+                    self.send_header(header, value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                return
+            rng = parse_range(self.headers.get("Range"), self.headers.get("If-Range"), tag, size)
+            if rng == UNSATISFIABLE:
+                return self.reply(416, "Requested range not satisfiable.", headers={"Content-Range": f"bytes */{size}"})
+            start, end = rng or (0, size - 1)
+            length = end - start + 1
+            self.send_response(206 if rng else 200)
+            self.send_header("Content-Type", mimetypes.guess_type(entry["filename"])[0] or "application/octet-stream")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Content-Disposition", content_disposition(entry["filename"]))
+            for header, value in common.items():
+                self.send_header(header, value)
+            self.send_header("Connection", "close")
+            if rng:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            self.close_connection = True
+            if self.command == "HEAD":
+                return
+            sent = self.send_file(f, start, length, None, dict(entry, total=size))
+        if sent == length and end == size - 1:
+            with tokens() as db:
+                stored = db.get(key)
+                if stored is not None:
+                    stored["downloads"] = (stored.get("downloads") or 0) + 1
+                    stored["last_download"] = time.time()
+
+    def download_once(self, token):
+        """Serve a one-time link's file, with Range support so downloads can resume."""
         with tokens() as db:
             entry, error = usable(db, token, "download", allow_done=True)
             if error:
@@ -618,14 +740,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not n:
                     break
                 sent += n
-                if time.time() - saved >= PROGRESS_SAVE_INTERVAL:
+                if token and time.time() - saved >= PROGRESS_SAVE_INTERVAL:
                     saved = time.time()
                     if record_delivery(token, offset + sent) == "revoked":
                         log(f"{entry['id']} {entry['filename']}: revoked during download")
                         break
         except OSError as e:
             log(f"{entry['id']} {entry['filename']}: interrupted at {offset + sent}/{entry['total']}: {e}")
-        record_delivery(token, offset + sent)
+        if token:
+            record_delivery(token, offset + sent)
         return sent
 
     @staticmethod
@@ -677,15 +800,24 @@ def cmd_serve(_args):
     server.serve_forever()
 
 
-def new_entry(kind, hours, note, **fields):
-    """Create a link and return its secret token; only the token's hash is stored."""
-    token = secrets.token_urlsafe(24)
-    key = token_key(token)
+def new_entry(kind, hours, note, name=None, **fields):
+    """Create a link and return its secret token; only the token's hash is stored.
+
+    A named link has no token: it is stored under its name and None is returned. hours=None
+    means the link never expires.
+    """
+    token = None if name else secrets.token_urlsafe(24)
+    key = named_key(name) if name else token_key(token)
     now = time.time()
     with tokens() as db:
+        existing = db.get(key)
+        if existing is not None and existing["state"] == "open":
+            raise ValueError(f"the name {name} is already in use by link {existing['id']}; revoke that first")
         db[key] = {
-            "kind": kind, "id": key[:8], "note": note, "created": now, "expires": now + hours * 3600,
+            "kind": kind, "id": token_key(key)[:8] if name else key[:8], "note": note, "created": now,
+            "expires": None if hours is None else now + hours * 3600,
             "state": "open", "filename": None, "total": None, "path": None, "finished": None, "ended": None,
+            **({"name": name} if name else {}),
             **fields,
         }
     return token
@@ -696,26 +828,53 @@ def create_link(hours, max_bytes, note=""):
     return new_entry("upload", hours, note, max_bytes=max_bytes)
 
 
-def create_share(path, hours, note=""):
-    """Create a download link for a file on this server; return its token.
+def create_share(path, hours, note="", forever=False, name=None):
+    """Create a download link for a file on this server; return its token (None for a named link).
 
-    Raises OSError or ValueError if the file can't be shared.
+    One-time links (the default) need hours. forever=True makes a permanent link that serves
+    the file's latest version; a name makes it a public named link at /f/<name> (and
+    implies forever). Raises OSError or ValueError if the file can't be shared.
     """
-    source = os.path.realpath(path)
+    if name is not None:
+        forever = True
+        if not NAME_RE.fullmatch(name):
+            raise ValueError("a name may use letters, digits, '.', '_' and '-', and must start with a letter or digit")
+    if forever and hours is not None:
+        raise ValueError("permanent links don't expire; leave out --hours")
+    if not forever and hours is None:
+        raise ValueError("a one-time link needs a deadline (hours)")
+    # A permanent link keeps the path as given, so a symlink there is followed on every request;
+    # a one-time link pins the file it points at now.
+    source = os.path.abspath(path) if forever else os.path.realpath(path)
     if not os.path.isfile(source):
         raise ValueError("not a file")
     with open(source, "rb") as f:  # fail now, not when the recipient clicks, if we can't read it
         st = os.fstat(f.fileno())
+    if forever:
+        return new_entry("download", None, note, name=name, forever=True, source=source,
+                         filename=name or os.path.basename(source), total=st.st_size,
+                         downloads=0, last_download=None)
     return new_entry("download", hours, note, source=source, filename=os.path.basename(source),
                      total=st.st_size, mtime_ns=st.st_mtime_ns, delivered=0, active=None)
+
+
+def live_size(entry):
+    """A permanent link's file size right now, or None if it can't be read."""
+    try:
+        return os.stat(entry["source"]).st_size
+    except OSError:
+        return None
 
 
 def download_url(token, name):
     return f"{PUBLIC_URL}/d/{token}/{quote(name)}"
 
 
-def curl_command(name, url):
-    return f"curl -fC - -o {shlex.quote(name)} {url}"
+def curl_command(name, url, resume=True):
+    # No -C for permanent links: after the file was updated, resuming an old partial download
+    # would glue the new version's tail onto the old version's start.
+    flags = "-fC - -o" if resume else "-fo"
+    return f"curl {flags} {shlex.quote(name)} {url}"
 
 
 def deadline(hours):
@@ -737,10 +896,29 @@ def cmd_new(args):
 
 def cmd_share(args):
     require_public_url()
+    forever = args.forever or args.name is not None
+    hours = args.hours if args.hours is not None or forever else 72
     try:
-        token = create_share(args.path, args.hours, args.note)
+        token = create_share(args.path, hours, args.note, forever=forever, name=args.name)
     except (OSError, ValueError) as e:
         sys.exit(f"Can't share {args.path}: {e}")
+    label = f"{' for ' + args.note if args.note else ''}"
+    if forever:
+        key = named_key(args.name) if args.name else token_key(token)
+        name = args.name or os.path.basename(args.path)
+        print(f"Permanent link {token_key(key)[:8] if args.name else key[:8]}{label}: serves "
+              f"{os.path.abspath(args.path)} (now {human(os.path.getsize(args.path))}) until you revoke it. "
+              f"Update the file and the link serves the new version.\n")
+        if args.name:
+            url = f"{PUBLIC_URL}/f/{quote(args.name)}"
+            print("Public address (anyone who knows or guesses the name can download it):\n")
+            print(f"  {url}\n")
+        else:
+            url = download_url(token, name)
+            print("Send this (a page with a Download button and a curl command):\n")
+            print(f"  {PUBLIC_URL}/d/{token}\n")
+        print(f"Straight to the file:  {curl_command(name, url, resume=False)}")
+        return
     name = os.path.basename(os.path.realpath(args.path))
     print(f"Link {token_key(token)[:8]}{' for ' + args.note if args.note else ''}: {name} "
           f"({human(os.path.getsize(args.path))}), download must start by {deadline(args.hours)}; "
@@ -766,6 +944,15 @@ def describe(entry):
     """One status line for a link, with progress for transfers in flight."""
     kind = kind_of(entry)
     state = "expired" if is_expired(entry) else entry["state"]
+    direction = "in" if kind == "upload" else "out"
+    if entry.get("forever") and state == "open":
+        size = live_size(entry)
+        last = entry.get("last_download")
+        last_text = f", last {datetime.fromtimestamp(last).strftime('%Y-%m-%d %H:%M')}" if last else ""
+        address = f"{PUBLIC_URL}/f/{entry['name']}" if entry.get("name") else "secret link"
+        detail = (f"{entry['filename']} ({human(size) if size is not None else 'MISSING'}), "
+                  f"{entry.get('downloads') or 0} downloads{last_text}, {address}")
+        return f"{entry['id']}  {direction:<3}  {'forever':<9}  {(entry['note'] or '-'):<20}  {detail}"
     if state in ("receiving", "sending"):
         got, idle = progress(entry)
         pct = got * 100 / entry["total"] if entry["total"] else 100
@@ -782,7 +969,6 @@ def describe(entry):
         detail = f"{shared}waiting, must start by {start_by}"
     else:
         detail = entry["filename"] or "-"
-    direction = "in" if kind == "upload" else "out"
     return f"{entry['id']}  {direction:<3}  {state:<9}  {(entry['note'] or '-'):<20}  {detail}"
 
 
@@ -833,9 +1019,17 @@ def cmd_watch(args):
 
 
 def revoke(link_id):
-    """Revoke the one link whose id starts with link_id; return it, or raise ValueError."""
+    """Revoke the one link whose id starts with link_id, or the named link called link_id.
+
+    Return it, or raise ValueError.
+    """
     with tokens() as db:
-        matches = [e for e in db.values() if e["id"].startswith(link_id)]
+        named = db.get(named_key(link_id))
+        if named is not None and named["state"] == "open":
+            matches = [named]
+        else:
+            matches = [e for e in db.values() if e["id"].startswith(link_id) and e["state"] != "revoked"]
+            matches = matches or [e for e in db.values() if e["id"].startswith(link_id)]
         if len(matches) != 1:
             raise ValueError(f"{len(matches)} links match {link_id!r}")
         entry = matches[0]
@@ -866,16 +1060,20 @@ def main():
     new.add_argument("--max", type=parse_size, default=parse_size("500G"), help="size limit (default 500G)")
     new.add_argument("--note", default="", help="who or what it is for")
     new.set_defaults(func=cmd_new)
-    share = sub.add_parser("share", help="create a one-time download link for a file")
+    share = sub.add_parser("share", help="create a download link for a file (one-time unless --forever/--name)")
     share.add_argument("path", help="file on this server to send")
-    share.add_argument("--hours", type=float, default=72, help="time the recipient has to start (default 72)")
+    share.add_argument("--hours", type=float, default=None,
+                       help="one-time links: time the recipient has to start (default 72)")
+    share.add_argument("--forever", action="store_true",
+                       help="permanent link: never expires, any number of downloads, serves the file's latest version")
+    share.add_argument("--name", help="permanent public link at /f/NAME (implies --forever), e.g. tool.jar")
     share.add_argument("--note", default="", help="who or what it is for")
     share.set_defaults(func=cmd_share)
     sub.add_parser("list", help="show links and transfer progress").set_defaults(func=cmd_list)
     watch = sub.add_parser("watch", help="follow transfers in flight until Ctrl-C")
     watch.add_argument("--interval", type=float, default=5, help="seconds between updates (default 5)")
     watch.set_defaults(func=cmd_watch)
-    revoke_cmd = sub.add_parser("revoke", help="revoke a link by id")
+    revoke_cmd = sub.add_parser("revoke", help="revoke a link by id, or a named link by its name")
     revoke_cmd.add_argument("id")
     revoke_cmd.set_defaults(func=cmd_revoke)
     args = parser.parse_args()
