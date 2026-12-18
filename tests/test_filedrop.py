@@ -560,6 +560,30 @@ class FiledropTest(unittest.TestCase):
         self.assertEqual(self.request("GET", f"/f/{token}")[0].status, 404)
         self.assertEqual(self.request("GET", "/d/Tool.jar")[0].status, 404)
 
+    def run_cli(self, *args):
+        """Run the real command line with this test's settings; return (exit code, output)."""
+        env = dict(os.environ, FILEDROP_STATE=filedrop.STATE, FILEDROP_DIR=self.drop,
+                   FILEDROP_PUBLIC_URL=filedrop.PUBLIC_URL)
+        script = os.path.join(os.path.dirname(__file__), "..", "filedrop.py")
+        proc = subprocess.run([sys.executable, "-I", script, *args], env=env,
+                              capture_output=True, text=True, timeout=30)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def test_cli_share_prints_a_working_link_in_every_mode(self):
+        path = os.path.join(self.tmp, "report.pdf")
+        self.write(path, b"data")
+        for args, route in [((), "/d/"), (("--hours", "5"), "/d/"),
+                            (("--forever",), "/d/"), (("--name", "Report.pdf"), "/f/Report.pdf")]:
+            code, out = self.run_cli("share", path, *args)
+            self.assertEqual(code, 0, f"share {args}: {out}")
+            self.assertIn(filedrop.PUBLIC_URL + route, out, f"share {args} printed no link: {out}")
+            self.assertNotIn("Traceback", out)
+        code, out = self.run_cli("new", "--note", "x")
+        self.assertEqual(code, 0, out)
+        self.assertIn(filedrop.PUBLIC_URL + "/u/", out)
+        code, out = self.run_cli("list")
+        self.assertEqual(code, 0, out)
+
     def test_parse_size(self):
         self.assertEqual(filedrop.parse_size("500G"), 500 << 30)
         self.assertEqual(filedrop.parse_size("1.5t"), int(1.5 * (1 << 40)))

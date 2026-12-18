@@ -921,7 +921,7 @@ def cmd_share(args):
         return
     name = os.path.basename(os.path.realpath(args.path))
     print(f"Link {token_key(token)[:8]}{' for ' + args.note if args.note else ''}: {name} "
-          f"({human(os.path.getsize(args.path))}), download must start by {deadline(args.hours)}; "
+          f"({human(os.path.getsize(args.path))}), download must start by {deadline(hours)}; "
           f"the link is spent once the whole file has been sent.\n")
     print("Send this (a page with a Download button and a resumable curl command):\n")
     print(f"  {PUBLIC_URL}/d/{token}\n")
